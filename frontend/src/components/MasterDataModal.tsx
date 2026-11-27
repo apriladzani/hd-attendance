@@ -503,7 +503,12 @@ export const MasterDataModal: React.FC<MasterDataModalProps> = ({
 
               {/* Add or Edit Form Drawer/Box */}
               {(isAddingEmp || editingEmpId) && (
-                <form onSubmit={handleSaveEmployee} className="p-4 bg-red-50/40 rounded-xl border border-red-200/80 space-y-3">
+                <div
+                  className="fixed inset-0 z-[60] flex items-center justify-center p-3 sm:p-4 bg-neutral-900/40"
+                  onMouseDown={(event) => { if (event.target === event.currentTarget) { setIsAddingEmp(false); setEditingEmpId(null); } }}
+                >
+                <form onSubmit={handleSaveEmployee} role="dialog" aria-modal="true" aria-label={editingEmpId ? 'Edit Data Karyawan' : 'Tambah Karyawan Baru'}
+                  className="w-full max-w-2xl max-h-[90vh] overflow-y-auto p-4 sm:p-5 bg-white rounded-2xl border border-neutral-200 shadow-2xl space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-[#D31027] uppercase tracking-wider">
                       {editingEmpId ? 'Edit Data Karyawan' : 'Tambah Karyawan Baru'}
@@ -527,7 +532,7 @@ export const MasterDataModal: React.FC<MasterDataModalProps> = ({
                     </p>
                   )}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     {/* NIP */}
                     <div>
                       <label className="block text-[11px] font-bold text-neutral-700 uppercase mb-1">
@@ -608,6 +613,7 @@ export const MasterDataModal: React.FC<MasterDataModalProps> = ({
                     </button>
                   </div>
                 </form>
+                </div>
               )}
 
               {/* Employees Table */}
@@ -615,7 +621,7 @@ export const MasterDataModal: React.FC<MasterDataModalProps> = ({
                 <table className="w-full text-left text-xs min-w-[700px]">
                   <thead className="bg-neutral-100 text-neutral-700 font-semibold border-b border-neutral-200">
                     <tr>
-                      <th className="py-2.5 px-3.5 w-16 text-center">ID</th>
+                      <th className="py-2.5 px-3.5 w-16 text-center">No</th>
                       <th className="py-2.5 px-3.5">NIP</th>
                       <th className="py-2.5 px-3.5">Nama Karyawan</th>
                       <th className="py-2.5 px-3.5">Level / Posisi</th>
@@ -625,12 +631,12 @@ export const MasterDataModal: React.FC<MasterDataModalProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-neutral-100">
-                    {employees.map((emp) => {
+                    {employees.map((emp, idx) => {
                       const pos = positions.find(p => p.id === emp.positionId) || { dailyWage: 50000, name: emp.positionName };
 
                       return (
                         <tr key={emp.id} className="hover:bg-neutral-50/50">
-                          <td className="py-2.5 px-3.5 text-center text-neutral-500 font-mono">{emp.id}</td>
+                          <td className="py-2.5 px-3.5 text-center text-neutral-500 font-mono" title={`ID database: ${emp.id}`}>{idx + 1}</td>
                           <td className="py-2.5 px-3.5 font-mono font-bold text-neutral-800">{emp.nip}</td>
                           <td className="py-2.5 px-3.5 font-semibold text-neutral-900">{emp.name}</td>
                           <td className="py-2.5 px-3.5 text-neutral-800">
