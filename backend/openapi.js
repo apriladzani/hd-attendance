@@ -92,16 +92,15 @@ export function buildOpenApiSpec({ port } = {}) {
         },
         delete: {
           tags: ['Employees'], summary: 'Hapus karyawan',
-          description: 'Ditolak (409) jika karyawan sudah punya riwayat absensi/gaji — ubah status ke `inactive` sebagai gantinya.',
+          description: 'Karyawan tanpa riwayat dihapus permanen. Karyawan yang punya riwayat absensi/gaji **diarsipkan** (`archived: true`): hilang dari daftar dan absensi, riwayatnya tetap tersimpan.',
           parameters: [{
             name: 'id', in: 'path', required: true,
             description: 'ID internal (angka) atau NIP (`employee_code`).',
             schema: { type: 'string' },
           }],
           responses: {
-            200: ok('Karyawan dihapus', ref('DeleteResult')),
+            200: ok('Karyawan dihapus atau diarsipkan', ref('ArchiveResult')),
             404: err('Karyawan tidak ditemukan'),
-            409: err('Karyawan memiliki riwayat absensi atau gaji'),
             ...std,
           },
         },
@@ -113,12 +112,26 @@ export function buildOpenApiSpec({ port } = {}) {
           responses: { 200: ok('Daftar absensi', { type: 'array', items: ref('Attendance') }), ...std },
         },
         post: {
-          tags: ['Attendance'], summary: 'Catat absensi',
-          description: 'Satu karyawan hanya boleh punya satu absensi per tanggal.',
+          tags: ['Attendance'], summary: 'Absen datang (dengan shift)',
+          description: [
+            'Tanggal dan jam diambil dari jam server (WIB), bukan dari klien.',
+            '',
+            'Absen datang dibuka **1 jam sebelum** shift dan **dikunci 15 menit 59 detik setelah** shift mulai (shift 06.00: 05.00.00 – 06.15.59). Di luar itu ditolak 403 dan hari itu dianggap tidak hadir.',
+            '',
+            'Satu karyawan hanya boleh punya satu absensi per tanggal. Daftar shift: `GET /api/shifts`.',
+          ].join('\n'),
           requestBody: body(ref('AttendanceCreate')),
           responses: {
-            201: ok('Absensi dicatat', ref('CreateResult')),
-            400: err('Field wajib kosong atau outlet tidak ditemukan'),
+            201: ok('Absensi dicatat', {
+              type: 'object',
+              properties: {
+                success: { type: 'boolean' }, id: { type: 'integer' },
+                attendance_date: { type: 'string', format: 'date' }, check_in: { type: 'string', example: '06:05:12' },
+                shift: { type: 'string', example: '06-15' },
+              },
+            }),
+            400: err('Karyawan/outlet/shift kosong atau tidak valid'),
+            403: err('Di luar jam absen shift (`code`: TOO_EARLY atau LOCKED)'),
             404: err('Karyawan tidak ditemukan'),
             409: err('Absensi untuk tanggal ini sudah tercatat'),
             ...std,
@@ -127,12 +140,15 @@ export function buildOpenApiSpec({ port } = {}) {
       },
       '/api/attendance/{id}': {
         put: {
-          tags: ['Attendance'], summary: 'Ubah absensi',
+          tags: ['Attendance'], summary: 'Absen pulang / ubah keterangan',
+          description: 'Kirim `check_out: true` untuk absen pulang: jamnya bebas, diambil dari jam server, tapi hanya di tanggal yang sama (sampai 23.59.59 WIB). Lewat dari itu ditolak 403 dan hari itu dianggap tidak hadir. `check_in` dan shift tidak bisa diubah.',
           parameters: [idParam()],
           requestBody: body(ref('AttendanceUpdate')),
           responses: {
             200: ok('Absensi diperbarui', ref('UpdateResult')),
             400: err('ID tidak valid'),
+            403: err('Batas absen pulang sudah lewat (`code`: CLOCK_OUT_CLOSED)'),
+            409: err('Absen pulang sudah tercatat'),
             404: err('Absensi tidak ditemukan'),
             ...std,
           },
@@ -146,6 +162,20 @@ export function buildOpenApiSpec({ port } = {}) {
             404: err('Absensi tidak ditemukan'),
             ...std,
           },
+        },
+      },
+
+      '/api/shifts': {
+        get: {
+          tags: ['Attendance'], summary: 'Daftar shift dan aturan jam absen',
+          responses: { 200: ok('Shift, aturan, dan jam server (WIB)', {
+            type: 'object',
+            properties: {
+              shifts: { type: 'array', items: { type: 'object', properties: { id: { type: 'string', example: '06-15' }, label: { type: 'string', example: '06.00 - 15.00' }, start: { type: 'string', example: '06:00' }, end: { type: 'string', example: '15:00' } } } },
+              rules: { type: 'object', properties: { earlyOpenMinutes: { type: 'integer', example: 60 }, lateGrace: { type: 'string', example: '15:59' } } },
+              now: { type: 'object', properties: { date: { type: 'string' }, time: { type: 'string' }, seconds: { type: 'integer' } } },
+            },
+          }), ...std },
         },
       },
 
@@ -181,11 +211,11 @@ export function buildOpenApiSpec({ port } = {}) {
         },
         delete: {
           tags: ['Outlets'], summary: 'Hapus outlet',
+          description: 'Outlet yang dipakai di riwayat absensi **diarsipkan** (`archived: true`). Menambah outlet dengan nama yang sama memulihkannya.',
           parameters: [idParam()],
           responses: {
-            200: ok('Outlet dihapus', ref('DeleteResult')),
+            200: ok('Outlet dihapus atau diarsipkan', ref('ArchiveResult')),
             404: err('Outlet tidak ditemukan'),
-            409: err('Outlet dipakai di riwayat absensi'),
             ...std,
           },
         },
@@ -370,6 +400,14 @@ export function buildOpenApiSpec({ port } = {}) {
           type: 'object',
           properties: { success: { type: 'boolean', example: true }, updated: { type: 'integer', example: 1 } },
         },
+        ArchiveResult: {
+          type: 'object',
+          properties: {
+            success: { type: 'boolean', example: true },
+            archived: { type: 'boolean', description: 'true jika diarsipkan (punya riwayat), bukan dihapus permanen' },
+            deleted: { type: 'integer', description: 'Jumlah baris yang dihapus permanen' },
+          },
+        },
         DeleteResult: {
           type: 'object',
           properties: { success: { type: 'boolean', example: true }, deleted: { type: 'integer', example: 1 } },
@@ -417,6 +455,9 @@ export function buildOpenApiSpec({ port } = {}) {
             employee_id: { type: 'integer' },
             outlet_id: { type: 'integer', nullable: true },
             outlet_name: { type: 'string', nullable: true },
+            employee_code: { type: 'string', nullable: true },
+            employee_name: { type: 'string', nullable: true },
+            shift: { type: 'string', nullable: true, example: '06-15' },
             attendance_date: { type: 'string', format: 'date' },
             check_in: { type: 'string', nullable: true, example: '08:00:00' },
             check_out: { type: 'string', nullable: true, example: '17:00:00' },
@@ -428,26 +469,18 @@ export function buildOpenApiSpec({ port } = {}) {
           },
         },
         AttendanceCreate: {
-          type: 'object', required: ['employee_id', 'attendance_date', 'outlet_name'],
+          type: 'object', required: ['employee_id', 'outlet_name', 'shift'],
           properties: {
             employee_id: { type: 'integer', example: 1 },
-            attendance_date: { type: 'string', format: 'date', example: '2026-11-17' },
-            outlet_name: { type: 'string', description: 'Nama outlet yang sudah terdaftar', example: 'Outlet Pusat' },
-            check_in: { type: 'string', example: '08:00' },
-            check_out: { type: 'string', example: '17:00' },
-            work_hours: { type: 'number', default: 0 },
-            overtime_hours: { type: 'number', default: 0 },
-            status: { type: 'string', default: 'present' },
-            notes: { type: 'string' },
+            outlet_name: { type: 'string', description: 'Nama outlet yang sudah terdaftar', example: 'Cisalak' },
+            shift: { type: 'string', enum: ['06-15', '09-20', '14-23'], description: '06.00-15.00, 09.00-20.00, atau 14.00-23.00' },
           },
         },
         AttendanceUpdate: {
           type: 'object',
-          description: 'Semua field ditimpa; field yang tidak dikirim di-reset ke default.',
+          description: 'Field yang tidak dikirim tidak berubah.',
           properties: {
-            check_in: { type: 'string', example: '08:00' },
-            check_out: { type: 'string', example: '17:00' },
-            work_hours: { type: 'number' },
+            check_out: { type: 'boolean', example: true, description: 'true = absen pulang sekarang (jam server)' },
             overtime_hours: { type: 'number' },
             status: { type: 'string', default: 'present' },
             notes: { type: 'string' },

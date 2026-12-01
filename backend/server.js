@@ -1,7 +1,8 @@
 import express from 'express';
 import cors from 'cors';
 import swaggerUi from 'swagger-ui-express';
-import { pool, ensureDatabase } from './db.js';
+import { pool, ensureDatabase, ensureColumns } from './db.js';
+import { SHIFTS, findShift, wibNow, clockInWindow } from './shifts.js';
 import { requireApiKey, hasApiKeysConfigured } from './apiKey.js';
 import { buildOpenApiSpec } from './openapi.js';
 
@@ -79,6 +80,7 @@ app.get('/api/employees', async (req, res) => {
         e.status, e.phone, e.join_date
       FROM employees e
       LEFT JOIN positions p ON p.id = e.position_id
+      WHERE e.deleted_at IS NULL
       ORDER BY e.id ASC
     `);
     res.json(rows);
@@ -97,8 +99,12 @@ app.post('/api/employees', async (req, res) => {
     if (!nip || !employeeName || !Number.isInteger(positionId) || positionId <= 0) {
       return res.status(400).json({ error: 'NIP, name, and position are required' });
     }
-    const [duplicateRows] = await pool.execute('SELECT id FROM employees WHERE employee_code = ? LIMIT 1', [nip]);
-    if (duplicateRows.length) return res.status(409).json({ error: 'NIP sudah digunakan karyawan lain.' });
+    const [duplicateRows] = await pool.execute('SELECT id, deleted_at FROM employees WHERE employee_code = ? LIMIT 1', [nip]);
+    if (duplicateRows.length) {
+      return res.status(409).json({ error: duplicateRows[0].deleted_at
+        ? 'NIP ini milik karyawan yang sudah dihapus (diarsipkan, riwayatnya tetap tersimpan). Gunakan NIP lain.'
+        : 'NIP sudah digunakan karyawan lain.' });
+    }
     const [positionRows] = await pool.execute('SELECT id, name FROM positions WHERE id = ? LIMIT 1', [positionId]);
     if (!positionRows.length) return res.status(400).json({ error: 'Posisi / level tidak ditemukan.' });
 
@@ -138,7 +144,7 @@ app.put('/api/employees/:id', async (req, res) => {
   try {
     connection = await pool.getConnection();
     await connection.beginTransaction();
-    const [existing] = await connection.execute('SELECT id FROM employees WHERE id = ? FOR UPDATE', [employeeId]);
+    const [existing] = await connection.execute('SELECT id FROM employees WHERE id = ? AND deleted_at IS NULL FOR UPDATE', [employeeId]);
     if (!existing.length) {
       await connection.rollback();
       return res.status(404).json({ error: 'Karyawan tidak ditemukan.' });
@@ -186,24 +192,22 @@ app.delete('/api/employees/:id', async (req, res) => {
 
   try {
     const [usageRows] = await pool.execute(
-      `SELECT
+      `SELECT e.id,
         (SELECT COUNT(*) FROM attendances WHERE employee_id = e.id) AS attendance_count,
         (SELECT COUNT(*) FROM payrolls WHERE employee_id = e.id) AS payroll_count
-       FROM employees e WHERE e.${field} = ?`,
+       FROM employees e WHERE e.${field} = ? AND e.deleted_at IS NULL`,
       [ref]
     );
-    if (usageRows.length && (Number(usageRows[0].attendance_count) > 0 || Number(usageRows[0].payroll_count) > 0)) {
-      return res.status(409).json({ error: 'Karyawan memiliki riwayat absensi atau gaji. Ubah status menjadi nonaktif agar riwayat tetap tersimpan.' });
+    if (!usageRows.length) {
+      return res.status(404).json({ error: 'Karyawan tidak ditemukan.' });
     }
-    const [result] = await pool.execute(
-      `DELETE FROM employees WHERE ${field} = ?`,
-      [ref]
-    );
-
-    if (result.affectedRows === 0) {
-      return res.status(404).json({ error: 'Employee not found' });
+    // An employee with history is archived, never hard-deleted: deleting the row
+    // would cascade and remove their attendance (and change past payroll).
+    if (Number(usageRows[0].attendance_count) > 0 || Number(usageRows[0].payroll_count) > 0) {
+      await pool.execute('UPDATE employees SET deleted_at = CURRENT_TIMESTAMP WHERE id = ? AND deleted_at IS NULL', [usageRows[0].id]);
+      return res.json({ success: true, archived: true });
     }
-
+    const [result] = await pool.execute('DELETE FROM employees WHERE id = ?', [usageRows[0].id]);
     res.json({ success: true, deleted: result.affectedRows });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete employee', detail: error.message });
@@ -327,7 +331,7 @@ app.delete('/api/payroll-batches/:id', async (req, res) => {
 
 app.get('/api/outlets', async (_req, res) => {
   try {
-    const [rows] = await pool.query('SELECT * FROM outlets ORDER BY id ASC');
+    const [rows] = await pool.query('SELECT * FROM outlets WHERE deleted_at IS NULL ORDER BY id ASC');
     res.json(rows.map((row) => ({ id: String(row.id), name: row.name, outlet_code: row.outlet_code })));
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch outlets', detail: error.message });
@@ -342,6 +346,15 @@ app.post('/api/outlets', async (req, res) => {
 
   try {
     const outletCode = String(name).trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+    const [sameCode] = await pool.execute('SELECT id, deleted_at FROM outlets WHERE outlet_code = ? LIMIT 1', [outletCode]);
+    if (sameCode.length && !sameCode[0].deleted_at) {
+      return res.status(409).json({ error: 'Outlet dengan nama ini sudah ada.' });
+    }
+    if (sameCode.length) {
+      // Re-adding an archived outlet restores it, so its attendance history links up again.
+      await pool.execute('UPDATE outlets SET deleted_at = NULL, name = ? WHERE id = ?', [String(name).trim(), sameCode[0].id]);
+      return res.status(201).json({ success: true, id: sameCode[0].id, name: String(name).trim(), restored: true });
+    }
     const [result] = await pool.execute(
       'INSERT INTO outlets (outlet_code, name) VALUES (?, ?)',
       [outletCode, String(name).trim()]
@@ -349,6 +362,9 @@ app.post('/api/outlets', async (req, res) => {
 
     res.status(201).json({ success: true, id: result.insertId, name: String(name).trim() });
   } catch (error) {
+    if (error.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ error: 'Outlet dengan nama ini sudah ada.' });
+    }
     res.status(500).json({ error: 'Failed to create outlet', detail: error.message });
   }
 });
@@ -361,7 +377,7 @@ app.put('/api/outlets/:id', async (req, res) => {
 
   try {
     const [result] = await pool.execute(
-      'UPDATE outlets SET name = ?, outlet_code = ? WHERE id = ?',
+      'UPDATE outlets SET name = ?, outlet_code = ? WHERE id = ? AND deleted_at IS NULL',
       [String(name).trim(), String(name).trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_'), Number(req.params.id)]
     );
 
@@ -371,6 +387,9 @@ app.put('/api/outlets/:id', async (req, res) => {
 
     res.json({ success: true, updated: result.affectedRows });
   } catch (error) {
+    if (error.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ error: 'Nama outlet sudah dipakai outlet lain (termasuk outlet yang sudah dihapus).' });
+    }
     res.status(500).json({ error: 'Failed to update outlet', detail: error.message });
   }
 });
@@ -378,17 +397,20 @@ app.put('/api/outlets/:id', async (req, res) => {
 app.delete('/api/outlets/:id', async (req, res) => {
   try {
     const outletId = Number(req.params.id);
-    const [attendanceRows] = await pool.execute(
-      'SELECT id FROM attendances WHERE outlet_id = ? LIMIT 1',
-      [outletId]
-    );
-    if (attendanceRows.length) {
-      return res.status(409).json({ error: 'Outlet tidak dapat dihapus karena digunakan dalam riwayat absensi.' });
-    }
-    const [result] = await pool.execute('DELETE FROM outlets WHERE id = ?', [outletId]);
-    if (result.affectedRows === 0) {
+    const [outletRows] = await pool.execute('SELECT id FROM outlets WHERE id = ? AND deleted_at IS NULL', [outletId]);
+    if (!outletRows.length) {
       return res.status(404).json({ error: 'Outlet not found' });
     }
+    const [usedRows] = await pool.execute(
+      `SELECT (SELECT COUNT(*) FROM attendances WHERE outlet_id = ?) + (SELECT COUNT(*) FROM employees WHERE outlet_id = ?) AS used`,
+      [outletId, outletId]
+    );
+    // An outlet that history points at is archived: the attendance rows keep its name.
+    if (Number(usedRows[0].used) > 0) {
+      await pool.execute('UPDATE outlets SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?', [outletId]);
+      return res.json({ success: true, archived: true });
+    }
+    const [result] = await pool.execute('DELETE FROM outlets WHERE id = ?', [outletId]);
     res.json({ success: true, deleted: result.affectedRows });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete outlet', detail: error.message });
@@ -460,15 +482,20 @@ app.delete('/api/positions/:id', async (req, res) => {
 app.get('/api/attendance', async (req, res) => {
   try {
     const [rows] = await pool.query(`
-      SELECT a.*, o.name AS outlet_name
+      SELECT a.*, o.name AS outlet_name, e.employee_code, e.name AS employee_name
       FROM attendances a
       LEFT JOIN outlets o ON o.id = a.outlet_id
+      LEFT JOIN employees e ON e.id = a.employee_id
       ORDER BY a.attendance_date DESC, a.id DESC
     `);
     res.json(rows);
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch attendance', detail: error.message });
   }
+});
+
+app.get('/api/shifts', (_req, res) => {
+  res.json({ shifts: SHIFTS, rules: { earlyOpenMinutes: 60, lateGrace: '15:59' }, now: wibNow() });
 });
 
 app.get('/api/payroll', async (req, res) => {
@@ -480,18 +507,31 @@ app.get('/api/payroll', async (req, res) => {
   }
 });
 
+// Clock-in. Date and time come from the server clock (WIB), never from the
+// client, so the shift lock cannot be bypassed by changing a device's clock.
 app.post('/api/attendance', async (req, res) => {
-  const { employee_id, attendance_date, check_in, check_out, work_hours, overtime_hours, status, notes, outlet_name } = req.body;
+  const { employee_id, outlet_name, shift: shiftId } = req.body || {};
 
-  if (!employee_id || !attendance_date || !outlet_name) {
-    return res.status(400).json({ error: 'Employee, attendance date, and selected outlet are required.' });
+  if (!employee_id || !outlet_name) {
+    return res.status(400).json({ error: 'Karyawan dan outlet wajib dipilih.' });
   }
+  const shift = findShift(shiftId);
+  if (!shift) {
+    return res.status(400).json({ error: `Pilih shift: ${SHIFTS.map((s) => s.label).join(', ')}.` });
+  }
+  const now = wibNow();
+  const window = clockInWindow(shift, now.seconds);
+  if (!window.ok) {
+    return res.status(403).json({ error: window.message, code: window.code });
+  }
+  const attendance_date = now.date;
+  const check_in = now.time;
   let connection;
   try {
     connection = await pool.getConnection();
     await connection.beginTransaction();
     const [employeeRows] = await connection.execute(
-      'SELECT id FROM employees WHERE id = ? FOR UPDATE',
+      'SELECT id FROM employees WHERE id = ? AND deleted_at IS NULL FOR UPDATE',
       [employee_id]
     );
     if (!employeeRows.length) {
@@ -507,7 +547,7 @@ app.post('/api/attendance', async (req, res) => {
       return res.status(409).json({ error: 'Absensi karyawan untuk tanggal ini sudah tercatat.' });
     }
     const [outletRows] = await connection.execute(
-      'SELECT id FROM outlets WHERE name = ? LIMIT 1',
+      'SELECT id FROM outlets WHERE name = ? AND deleted_at IS NULL LIMIT 1',
       [String(outlet_name).trim()]
     );
     if (outletRows.length === 0) {
@@ -515,13 +555,14 @@ app.post('/api/attendance', async (req, res) => {
       return res.status(400).json({ error: 'Outlet yang dipilih tidak ditemukan.' });
     }
     const outletId = outletRows[0].id;
+    const notes = `Shift ${shift.label} · absen datang ${check_in.slice(0, 5)} WIB`;
     const [result] = await connection.execute(
-      `INSERT INTO attendances (employee_id, outlet_id, attendance_date, check_in, check_out, work_hours, overtime_hours, status, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [employee_id, outletId, attendance_date, check_in || null, check_out || null, work_hours || 0, overtime_hours || 0, status || 'present', notes || '']
+      `INSERT INTO attendances (employee_id, outlet_id, attendance_date, check_in, check_out, work_hours, overtime_hours, status, notes, shift)
+       VALUES (?, ?, ?, ?, NULL, 0, 0, 'present', ?, ?)`,
+      [employee_id, outletId, attendance_date, check_in, notes, shift.id]
     );
     await connection.commit();
-    res.status(201).json({ success: true, id: result.insertId });
+    res.status(201).json({ success: true, id: result.insertId, attendance_date, check_in, shift: shift.id });
   } catch (error) {
     if (connection) {
       try { await connection.rollback(); } catch { /* transaction may not have started */ }
@@ -541,20 +582,43 @@ app.put('/api/attendance/:id', async (req, res) => {
     return res.status(400).json({ error: 'A valid attendance id is required' });
   }
 
-  const { check_in, check_out, work_hours, overtime_hours, status, notes } = req.body || {};
+  // Clock-out (body.check_out present): free time, but only on the same day.
+  // After 23:59:59 the record stays without check-out and counts as absent.
+  // check_in and shift cannot be changed here.
   try {
+    const [rows] = await pool.execute(
+      `SELECT id, DATE_FORMAT(attendance_date, '%Y-%m-%d') AS attendance_date, check_in, check_out, notes
+       FROM attendances WHERE id = ?`,
+      [id]
+    );
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Attendance record not found' });
+    }
+    const record = rows[0];
+    const body = req.body || {};
+    if (body.check_out) {
+      if (record.check_out) {
+        return res.status(409).json({ error: 'Absen pulang sudah tercatat.' });
+      }
+      const now = wibNow();
+      if (record.attendance_date !== now.date) {
+        return res.status(403).json({ error: `Batas absen pulang untuk tanggal ${record.attendance_date} sudah lewat (23.59). Hari itu dianggap tidak hadir.`, code: 'CLOCK_OUT_CLOSED' });
+      }
+      const inSeconds = record.check_in ? String(record.check_in).split(':').reduce((acc, part) => acc * 60 + Number(part), 0) : now.seconds;
+      const workHours = Math.max(0, (now.seconds - inSeconds) / 3600).toFixed(2);
+      const notes = `${record.notes ? `${record.notes} · ` : ''}absen pulang ${now.time.slice(0, 5)} WIB`;
+      await pool.execute(
+        'UPDATE attendances SET check_out = ?, work_hours = ?, notes = ? WHERE id = ? AND check_out IS NULL',
+        [now.time, workHours, notes, id]
+      );
+      return res.json({ success: true, updated: 1, check_out: now.time });
+    }
     const [result] = await pool.execute(
       `UPDATE attendances
-       SET check_in = ?, check_out = ?, work_hours = ?, overtime_hours = ?, status = ?, notes = ?
+       SET overtime_hours = COALESCE(?, overtime_hours), status = COALESCE(?, status), notes = COALESCE(?, notes)
        WHERE id = ?`,
-      [check_in || null, check_out || null, work_hours || 0, overtime_hours || 0, status || 'present', notes || '', id]
+      [body.overtime_hours ?? null, body.status ?? null, body.notes ?? null, id]
     );
-    if (result.affectedRows === 0) {
-      const [rows] = await pool.execute('SELECT id FROM attendances WHERE id = ?', [id]);
-      if (rows.length === 0) {
-        return res.status(404).json({ error: 'Attendance record not found' });
-      }
-    }
     res.json({ success: true, updated: result.affectedRows });
   } catch (error) {
     res.status(500).json({ error: 'Failed to update attendance record', detail: error.message });
@@ -602,6 +666,9 @@ try {
   } else {
     await ensureDatabase();
   }
+  // Additive columns (archive, shift) are needed by the routes above; this only
+  // adds missing columns and never changes existing rows.
+  await ensureColumns();
   app.listen(PORT, () => {
     console.log(`Backend server running on http://localhost:${PORT}`);
     console.log(`API docs available at http://localhost:${PORT}/docs`);

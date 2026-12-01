@@ -69,9 +69,14 @@ const normalizeAttendance = (row: any, employees: Employee[] = []): AttendanceRe
   const rawStatus = String(row.status ?? '').trim().toLowerCase();
   const verifiedByAdmin = Boolean(row.verifiedByAdmin ?? row.verified_by_admin);
 
+  const date = normalizeAttendanceDate(row.attendance_date ?? row.date);
+
   let status: AttendanceStatus;
   if (clockOut || verifiedByAdmin) {
     status = 'Sudah Pulang';
+  } else if (clockIn && date < getTodayDateString()) {
+    // No clock-out before 23:59 of that day: counted as absent.
+    status = 'Tidak Hadir';
   } else if (rawStatus === 'late' || rawStatus === 'perlu verifikasi') {
     status = 'Perlu Verifikasi';
   } else if (clockIn) {
@@ -85,15 +90,16 @@ const normalizeAttendance = (row: any, employees: Employee[] = []): AttendanceRe
     employeeId,
     outletId: row.outlet_id == null ? undefined : String(row.outlet_id),
     nip: String(row.nip ?? row.employee_code ?? employee?.nip ?? `HD-${employeeId.padStart(3, '0')}`),
-    employeeName: String(row.employeeName ?? row.employee_name ?? row.name ?? employee?.name ?? 'Karyawan'),
+    employeeName: String(row.employeeName ?? row.employee_name ?? employee?.name ?? row.name ?? 'Karyawan'),
     outlet: outletName && !/^\d+$/.test(String(outletName)) ? String(outletName) : 'Outlet tidak ditemukan',
-    date: normalizeAttendanceDate(row.attendance_date ?? row.date),
+    date,
     clockIn,
     clockOut,
     status,
     isValid: Boolean(clockOut || verifiedByAdmin),
     verifiedByAdmin,
     notes: row.notes ?? undefined,
+    shift: row.shift ?? undefined,
   };
 };
 
@@ -261,154 +267,63 @@ export default function App() {
     }
   };
 
-  // Handle Absen Datang (Clock In)
-  const handleClockIn = async (employeeId: string, outlet: Outlet, timeStr: string) => {
+  // Handle Absen Datang (Clock In). The server decides the time (WIB) and
+  // enforces the shift lock, so the record is added only after it accepts.
+  const handleClockIn = async (employeeId: string, outlet: Outlet, shiftId: string) => {
     const emp = employees.find(e => e.id === employeeId);
     if (!emp) throw new Error('Karyawan tidak ditemukan.');
-    const existingRecord = attendanceRecords.find(r => r.employeeId === employeeId && r.date === todayStr);
-
-    const localRecord: AttendanceRecord = {
-      id: existingRecord?.id || `ATT-${employeeId}-${todayStr}`,
+    let response: Response;
+    try {
+      response = await apiFetch(`${API_BASE}/api/attendance`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ employee_id: Number(employeeId), outlet_name: outlet, shift: shiftId }),
+      });
+    } catch {
+      throw new Error('Server tidak dapat dihubungi. Absen datang belum tersimpan.');
+    }
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || result.detail || 'Absen datang gagal disimpan.');
+    const clockIn = String(result.check_in || '').slice(0, 5);
+    const record: AttendanceRecord = {
+      id: String(result.id),
       employeeId,
       nip: emp.nip,
       employeeName: emp.name,
       outlet,
-      date: todayStr,
-      clockIn: timeStr,
+      date: result.attendance_date || todayStr,
+      clockIn,
       clockOut: null,
       status: 'Sedang Bekerja',
       isValid: false,
       verifiedByAdmin: false,
-      notes: `Absen datang pukul ${timeStr} WIB`
+      shift: result.shift || shiftId,
     };
-
-    setAttendanceRecords(prev => {
-      const existingIndex = prev.findIndex(r => r.employeeId === employeeId && r.date === todayStr);
-      if (existingIndex >= 0) {
-        const updated = [...prev];
-        updated[existingIndex] = localRecord;
-        return updated;
-      }
-      return [localRecord, ...prev];
-    });
-
-    try {
-      const isPersisted = /^\d+$/.test(localRecord.id);
-      const response = await apiFetch(isPersisted
-        ? `${API_BASE}/api/attendance/${encodeURIComponent(localRecord.id)}`
-        : `${API_BASE}/api/attendance`, {
-        method: isPersisted ? 'PUT' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          employee_id: Number(employeeId.replace(/\D/g, '')) || 1,
-          attendance_date: todayStr,
-          outlet_name: outlet,
-          check_in: timeStr,
-          check_out: null,
-          work_hours: 0,
-          overtime_hours: 0,
-          status: 'present',
-          notes: `Absen datang pukul ${timeStr} WIB`,
-        }),
-      });
-      if (!response.ok) {
-        const error = await response.json().catch(() => ({}));
-        throw new Error(error.detail || error.error || 'Absen datang gagal disimpan.');
-      }
-      if (!isPersisted) {
-        const result = await response.json();
-        if (result.id) {
-          setAttendanceRecords(prev => prev.map(record => record.id === localRecord.id
-            ? { ...record, id: String(result.id) }
-            : record));
-        }
-      }
-    } catch (error) {
-      const previousRecords = attendanceRecords.filter(record => record.employeeId === employeeId && record.date === todayStr);
-      setAttendanceRecords(prev => [
-        ...prev.filter(record => record.employeeId !== employeeId || record.date !== todayStr),
-        ...previousRecords,
-      ]);
-      throw error instanceof Error ? error : new Error('Absen datang gagal disimpan.');
-    }
+    setAttendanceRecords(prev => [record, ...prev.filter(r => !(r.employeeId === employeeId && r.date === record.date))]);
+    return clockIn;
   };
 
-  // Handle Absen Pulang (Clock Out)
-  const handleClockOut = async (employeeId: string, outlet: Outlet, timeStr: string) => {
+  // Handle Absen Pulang (Clock Out): free time, same day only (server checks).
+  const handleClockOut = async (employeeId: string) => {
     const existingRecord = attendanceRecords.find(r => r.employeeId === employeeId && r.date === todayStr);
-    const localRecordId = existingRecord?.id || `ATT-${employeeId}-${todayStr}`;
-    setAttendanceRecords(prev => {
-      const existingIndex = prev.findIndex(r => r.employeeId === employeeId && r.date === todayStr);
-
-      if (existingIndex >= 0) {
-        const updated = [...prev];
-        const existing = updated[existingIndex];
-        updated[existingIndex] = {
-          ...existing,
-          clockOut: timeStr,
-          status: 'Sudah Pulang',
-          isValid: true,
-          notes: `Hadir lengkap (${existing.clockIn} - ${timeStr})`
-        };
-        return updated;
-      }
-
-      const emp = employees.find(e => e.id === employeeId);
-      const fallbackRecord: AttendanceRecord = {
-        id: localRecordId,
-        employeeId,
-        nip: emp ? emp.nip : '',
-        employeeName: emp ? emp.name : employeeId,
-        outlet,
-        date: todayStr,
-        clockIn: '08:00',
-        clockOut: timeStr,
-        status: 'Sudah Pulang',
-        isValid: true,
-        verifiedByAdmin: false,
-      };
-      return [fallbackRecord, ...prev];
-    });
-
+    if (!existingRecord || !/^\d+$/.test(existingRecord.id)) throw new Error('Belum ada absen datang hari ini.');
+    let response: Response;
     try {
-      const isPersisted = /^\d+$/.test(localRecordId);
-      const response = await apiFetch(isPersisted
-        ? `${API_BASE}/api/attendance/${encodeURIComponent(localRecordId)}`
-        : `${API_BASE}/api/attendance`, {
-        method: isPersisted ? 'PUT' : 'POST',
+      response = await apiFetch(`${API_BASE}/api/attendance/${encodeURIComponent(existingRecord.id)}`, {
+        method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          employee_id: Number(employeeId.replace(/\D/g, '')) || 1,
-          attendance_date: todayStr,
-          outlet_name: outlet,
-          check_in: existingRecord?.clockIn || '08:00',
-          check_out: timeStr,
-          work_hours: 8,
-          overtime_hours: 0,
-          status: 'present',
-          notes: `Hadir lengkap (${timeStr})`,
-        }),
+        body: JSON.stringify({ check_out: true }),
       });
-      if (!response.ok) {
-        const error = await response.json().catch(() => ({}));
-        throw new Error(error.detail || error.error || 'Absen pulang gagal disimpan.');
-      }
-      if (!isPersisted) {
-        const result = await response.json();
-        if (result.id) {
-          setAttendanceRecords(prev => prev.map(record => record.id === localRecordId
-            ? { ...record, id: String(result.id) }
-            : record));
-        }
-      }
-    } catch (error) {
-      const previousRecords = attendanceRecords.filter(record => record.employeeId === employeeId && record.date === todayStr);
-      setAttendanceRecords(prev => [
-        ...prev.filter(record => record.employeeId !== employeeId || record.date !== todayStr),
-        ...previousRecords,
-      ]);
-      throw error instanceof Error ? error : new Error('Absen pulang gagal disimpan.');
+    } catch {
+      throw new Error('Server tidak dapat dihubungi. Absen pulang belum tersimpan.');
     }
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || result.detail || 'Absen pulang gagal disimpan.');
+    const clockOut = String(result.check_out || '').slice(0, 5);
+    setAttendanceRecords(prev => prev.map(record => record.id === existingRecord.id
+      ? { ...record, clockOut, status: 'Sudah Pulang', isValid: true }
+      : record));
+    return clockOut;
   };
 
   // Handle Admin Manual Verification of incomplete records

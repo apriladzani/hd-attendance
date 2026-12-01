@@ -268,3 +268,23 @@ export async function ensureDatabase() {
     connection.release();
   }
 }
+
+// Additive schema changes only: adds columns that are missing and never touches
+// existing rows. Runs on every start, also when DB_AUTO_MIGRATE=false.
+//   employees.deleted_at, outlets.deleted_at  archive instead of delete (history stays)
+//   attendances.shift                         work shift chosen at clock-in
+const ADDITIVE_COLUMNS = [
+  ['employees', 'deleted_at', 'TIMESTAMP NULL DEFAULT NULL'],
+  ['outlets', 'deleted_at', 'TIMESTAMP NULL DEFAULT NULL'],
+  ['attendances', 'shift', 'VARCHAR(20) NULL DEFAULT NULL'],
+];
+
+export async function ensureColumns() {
+  for (const [table, column, definition] of ADDITIVE_COLUMNS) {
+    const [rows] = await pool.query(`SHOW COLUMNS FROM \`${table}\` LIKE ?`, [column]);
+    if (rows.length === 0) {
+      await pool.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${column}\` ${definition}`);
+      console.log(`Schema: added ${table}.${column}`);
+    }
+  }
+}

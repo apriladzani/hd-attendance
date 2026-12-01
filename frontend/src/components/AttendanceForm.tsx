@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Employee, Outlet, OutletItem, AttendanceRecord, AttendanceStatus } from '../types';
 import { AttendanceStatusBadge } from './AttendanceStatus';
 import { formatIndonesianDate, getTodayDateString, formatWIBTime } from '../utils/formatters';
+import { SHIFTS, findShift, shiftGate, shiftLabel, wibSecondsOfDay } from '../utils/shifts';
 import { 
   LogIn, 
   LogOut, 
@@ -14,15 +15,16 @@ import {
   User, 
   Info,
   History,
-  AlertCircle
+  AlertCircle,
+  Lock
 } from 'lucide-react';
 
 interface AttendanceFormProps {
   employees: Employee[];
   outlets: OutletItem[];
   attendanceRecords: AttendanceRecord[];
-  onClockIn: (employeeId: string, outlet: Outlet, timeStr: string) => Promise<void>;
-  onClockOut: (employeeId: string, outlet: Outlet, timeStr: string) => Promise<void>;
+  onClockIn: (employeeId: string, outlet: Outlet, shiftId: string) => Promise<string>;
+  onClockOut: (employeeId: string) => Promise<string>;
 }
 
 export const AttendanceForm: React.FC<AttendanceFormProps> = ({
@@ -35,6 +37,8 @@ export const AttendanceForm: React.FC<AttendanceFormProps> = ({
   // Currently selected employee
   const [selectedEmpId, setSelectedEmpId] = useState<string>(employees.find(employee => employee.status === 'active')?.id || employees[0]?.id || '');
   const [selectedOutlet, setSelectedOutlet] = useState<Outlet>('');
+  const [selectedShiftId, setSelectedShiftId] = useState<string>('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
   
   // Searchable dropdown state
   const [isEmployeeDropdownOpen, setIsEmployeeDropdownOpen] = useState(false);
@@ -92,7 +96,11 @@ export const AttendanceForm: React.FC<AttendanceFormProps> = ({
   const [summaryDate, setSummaryDate] = useState(todayStr);
   useEffect(() => {
     setSelectedOutlet('');
+    setSelectedShiftId('');
   }, [todayStr]);
+
+  const selectedShift = findShift(selectedShiftId);
+  const gate = selectedShift ? shiftGate(selectedShift, wibSecondsOfDay(currentTime)) : null;
 
   // Find attendance record for current employee today
   const todayRecord = useMemo(() => {
@@ -107,44 +115,47 @@ export const AttendanceForm: React.FC<AttendanceFormProps> = ({
     return todayRecord.status;
   }, [todayRecord]);
 
-  // Button logic
-  const canClockIn = currentStatus === 'Belum Absen' && Boolean(selectedOutlet);
-  const canClockOut = currentStatus === 'Sedang Bekerja';
+  // Button logic. Clock-in needs an outlet and a shift whose window is open
+  // (1 hour before start until start + 15:59); the server checks it again.
+  const canClockIn = currentStatus === 'Belum Absen' && Boolean(selectedOutlet) && gate?.state === 'open' && !isSubmitting;
+  const canClockOut = currentStatus === 'Sedang Bekerja' && !isSubmitting;
   const isCompleted = currentStatus === 'Sudah Pulang';
 
   // Handle Clock In
   const handleClockIn = async () => {
-    if (!canClockIn) return;
-    const timeStr = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(currentTime);
-    
+    if (!canClockIn || !selectedShift) return;
+    setIsSubmitting(true);
     try {
-      await onClockIn(selectedEmpId, selectedOutlet, timeStr);
+      const timeStr = await onClockIn(selectedEmpId, selectedOutlet, selectedShift.id);
       setNotification({
         type: 'success',
-        message: `Berhasil Absen Datang untuk ${currentEmployee.name} pada pukul ${timeStr} WIB di Outlet ${selectedOutlet}.`
+        message: `Berhasil Absen Datang untuk ${currentEmployee.name} pukul ${timeStr} WIB, shift ${selectedShift.label}, di Outlet ${selectedOutlet}.`
       });
     } catch (error) {
       setNotification({ type: 'warning', message: error instanceof Error ? error.message : 'Absensi gagal disimpan.' });
+    } finally {
+      setIsSubmitting(false);
     }
 
     setTimeout(() => {
       setNotification(null);
-    }, 4500);
+    }, 6000);
   };
 
   // Handle Clock Out
   const handleClockOut = async () => {
     if (!canClockOut) return;
-    const timeStr = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(currentTime);
-    
+    setIsSubmitting(true);
     try {
-      await onClockOut(selectedEmpId, selectedOutlet, timeStr);
+      const timeStr = await onClockOut(selectedEmpId);
       setNotification({
         type: 'success',
         message: `Berhasil Absen Pulang untuk ${currentEmployee.name} pada pukul ${timeStr} WIB. Kehadiran hari ini tercatat!`
       });
     } catch (error) {
       setNotification({ type: 'warning', message: error instanceof Error ? error.message : 'Absensi pulang gagal disimpan.' });
+    } finally {
+      setIsSubmitting(false);
     }
 
     setTimeout(() => {
@@ -301,6 +312,48 @@ export const AttendanceForm: React.FC<AttendanceFormProps> = ({
               </div>
             </div>
 
+            {/* 2b. Shift */}
+            <div>
+              <span className="block text-xs font-semibold text-neutral-700 mb-1.5 uppercase tracking-wider" id="shift-label">
+                Shift Kerja *
+              </span>
+              <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-labelledby="shift-label">
+                {SHIFTS.map(shift => {
+                  const state = shiftGate(shift, wibSecondsOfDay(currentTime)).state;
+                  const active = selectedShiftId === shift.id;
+                  return (
+                    <button
+                      key={shift.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => setSelectedShiftId(shift.id)}
+                      className={`px-2 py-2.5 rounded-lg border text-xs sm:text-sm font-semibold tabular-nums transition-colors cursor-pointer ${
+                        active ? 'bg-red-50 border-[#D31027] text-[#D31027]' : 'bg-neutral-50 border-neutral-200 text-neutral-800 hover:bg-neutral-100'
+                      }`}
+                    >
+                      <span className="block">{shift.label}</span>
+                      <span className={`block text-[10px] font-medium mt-0.5 ${state === 'open' ? 'text-emerald-700' : 'text-neutral-500'}`}>
+                        {state === 'open' ? 'Bisa absen' : state === 'early' ? 'Belum dibuka' : 'Terkunci'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              {selectedShift && gate && currentStatus === 'Belum Absen' && (
+                <p className={`mt-2 text-[11px] flex items-start gap-1.5 ${gate.state === 'locked' ? 'text-rose-700' : 'text-neutral-600'}`}>
+                  {gate.state === 'locked' ? <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" /> : <Clock className="w-3.5 h-3.5 shrink-0 mt-0.5" />}
+                  <span>
+                    {gate.state === 'locked'
+                      ? `Absen datang shift ${selectedShift.label} sudah dikunci (terlambat lebih dari 15 menit, batas ${gate.closesAt} WIB). Hari ini dianggap tidak hadir.`
+                      : gate.state === 'early'
+                        ? `Absen datang shift ${selectedShift.label} dibuka pukul ${gate.opensAt} WIB.`
+                        : `Absen datang bisa sampai pukul ${gate.closesAt} WIB. Lewat dari itu terkunci.`}
+                  </span>
+                </p>
+              )}
+            </div>
+
             {/* 3. Tanggal dan Waktu (Read-only real-time digital clock) */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
               {/* Date */}
@@ -375,8 +428,8 @@ export const AttendanceForm: React.FC<AttendanceFormProps> = ({
               {isCompleted
                 ? `Absensi hari ini untuk ${currentEmployee.name} telah selesai (Sudah Pulang). Data kehadiran tercatat untuk rekap gaji.`
                 : canClockOut
-                ? `${currentEmployee.name} sedang bekerja sejak pukul ${todayRecord?.clockIn} WIB. Klik Absen Pulang saat jam kerja selesai.`
-                : `Pilih karyawan dan pastikan outlet sesuai sebelum menekan tombol Absen Datang.`}
+                ? `${currentEmployee.name} sedang bekerja sejak pukul ${todayRecord?.clockIn} WIB (shift ${shiftLabel(todayRecord?.shift)}). Absen pulang bebas jamnya, paling lambat 23.59 hari ini; lewat dari itu dianggap tidak hadir.`
+                : `Pilih karyawan, outlet, dan shift sebelum menekan Absen Datang. Absen datang dibuka 1 jam sebelum shift dan dikunci 15 menit setelah shift dimulai.`}
             </p>
           </div>
         </form>
@@ -399,7 +452,7 @@ export const AttendanceForm: React.FC<AttendanceFormProps> = ({
         <div className="overflow-x-auto">
           <table className="w-full min-w-[850px] text-left text-xs">
             <thead><tr className="border-b border-neutral-200 bg-neutral-50 text-neutral-600 font-semibold">
-              <th className="py-2.5 px-3.5">NIP</th><th className="py-2.5 px-3.5">Nama Karyawan</th><th className="py-2.5 px-3.5">Outlet</th><th className="py-2.5 px-3.5">Level / Posisi</th><th className="py-2.5 px-3.5">Tanggal</th><th className="py-2.5 px-3.5 text-center">Jam Datang</th><th className="py-2.5 px-3.5 text-center">Jam Pulang</th><th className="py-2.5 px-3.5 text-center">Status</th>
+              <th className="py-2.5 px-3.5">NIP</th><th className="py-2.5 px-3.5">Nama Karyawan</th><th className="py-2.5 px-3.5">Outlet</th><th className="py-2.5 px-3.5">Level / Posisi</th><th className="py-2.5 px-3.5">Tanggal</th><th className="py-2.5 px-3.5 text-center">Shift</th><th className="py-2.5 px-3.5 text-center">Jam Datang</th><th className="py-2.5 px-3.5 text-center">Jam Pulang</th><th className="py-2.5 px-3.5 text-center">Status</th>
             </tr></thead>
             <tbody className="divide-y divide-neutral-100">
               {summaryRecords.length ? summaryRecords.map(record => {
@@ -410,11 +463,12 @@ export const AttendanceForm: React.FC<AttendanceFormProps> = ({
                   <td className="py-3 px-3.5 text-neutral-600">{record.outlet}</td>
                   <td className="py-3 px-3.5 text-neutral-700">{employee?.positionName || '-'}</td>
                   <td className="py-3 px-3.5 text-neutral-600">{formatIndonesianDate(record.date)}</td>
+                  <td className="py-3 px-3.5 text-center font-mono tabular-nums whitespace-nowrap">{shiftLabel(record.shift)}</td>
                   <td className="py-3 px-3.5 text-center font-mono tabular-nums">{record.clockIn || '-'}</td>
                   <td className="py-3 px-3.5 text-center font-mono tabular-nums">{record.clockOut || '-'}</td>
-                  <td className="py-3 px-3.5 text-center"><AttendanceStatusBadge status={record.status} /></td>
+                  <td className="py-3 px-3.5 text-center"><AttendanceStatusBadge status={!record.clockOut && !record.verifiedByAdmin && record.clockIn && record.date < todayStr ? 'Tidak Hadir' : record.status} /></td>
                 </tr>;
-              }) : <tr><td colSpan={8} className="py-10 text-center text-neutral-500">Belum ada data absensi pada tanggal ini.</td></tr>}
+              }) : <tr><td colSpan={9} className="py-10 text-center text-neutral-500">Belum ada data absensi pada tanggal ini.</td></tr>}
             </tbody>
           </table>
         </div>

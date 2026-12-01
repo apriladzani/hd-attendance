@@ -99,12 +99,16 @@ export const PayrollFilters: React.FC<PayrollFiltersProps> = ({
             </span>
             <select
               value={outlet}
-              onChange={(e) => setOutlet(e.target.value as 'all' | Outlet)}
+              onChange={(e) => {
+                const next = e.target.value as 'all' | Outlet;
+                setOutlet(next);
+                onApplyFilters({ period, startDate, endDate, outlet: next, search });
+              }}
               className="flex-1 sm:flex-initial px-3 py-1.5 text-xs font-medium bg-neutral-50 border border-neutral-200 rounded-lg text-neutral-900 focus:outline-none focus:border-[#D31027] cursor-pointer"
             >
               <option value="all">Semua Outlet</option>
               {outlets.map((o) => (
-                <option key={o.id} value={o.id}>
+                <option key={o.id} value={o.name}>
                   {o.name}
                 </option>
               ))}
@@ -145,8 +149,11 @@ export const PayrollFilters: React.FC<PayrollFiltersProps> = ({
               <input
                 type="text"
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Cari nama karyawan..."
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  onApplyFilters({ period, startDate, endDate, outlet, search: e.target.value });
+                }}
+                placeholder="Cari nama atau NIP karyawan..."
                 className="w-full pl-8 pr-3 py-1.5 text-xs bg-neutral-50 border border-neutral-200 rounded-lg text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:border-[#D31027]"
               />
             </div>

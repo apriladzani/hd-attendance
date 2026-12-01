@@ -6,8 +6,8 @@ interface AttendancePageProps {
   employees: Employee[];
   outlets: OutletItem[];
   attendanceRecords: AttendanceRecord[];
-  onClockIn: (employeeId: string, outlet: Outlet, timeStr: string) => Promise<void>;
-  onClockOut: (employeeId: string, outlet: Outlet, timeStr: string) => Promise<void>;
+  onClockIn: (employeeId: string, outlet: Outlet, shiftId: string) => Promise<string>;
+  onClockOut: (employeeId: string) => Promise<string>;
 }
 
 export const AttendancePage: React.FC<AttendancePageProps> = ({

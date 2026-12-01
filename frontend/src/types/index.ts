@@ -22,7 +22,7 @@ export interface Employee {
   joinDate?: string;
 }
 
-export type AttendanceStatus = 'Belum Absen' | 'Sedang Bekerja' | 'Sudah Pulang' | 'Perlu Verifikasi';
+export type AttendanceStatus = 'Belum Absen' | 'Sedang Bekerja' | 'Sudah Pulang' | 'Perlu Verifikasi' | 'Tidak Hadir';
 
 export interface AttendanceRecord {
   id: string;
@@ -38,6 +38,7 @@ export interface AttendanceRecord {
   isValid: boolean;
   verifiedByAdmin?: boolean;
   notes?: string;
+  shift?: string; // shift id, e.g. '06-15'
 }
 
 export type PeriodType = 'harian' | 'mingguan' | 'bulanan' | 'custom';

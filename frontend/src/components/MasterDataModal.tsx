@@ -89,7 +89,7 @@ export const MasterDataModal: React.FC<MasterDataModalProps> = ({
   };
 
   const handleDeleteOutlet = async (id: string, name: string) => {
-    if (confirm(`Yakin ingin menghapus outlet "${name}"?`)) {
+    if (confirm(`Yakin ingin menghapus outlet "${name}"?\n\nOutlet hilang dari daftar dan pilihan absensi. Riwayat absensi di outlet ini tetap tersimpan.`)) {
       try {
         await onUpdateOutlets(outlets.filter(o => o.id !== id));
       } catch (error) {
@@ -209,7 +209,7 @@ export const MasterDataModal: React.FC<MasterDataModalProps> = ({
   };
 
   const handleDeleteEmployee = async (emp: Employee) => {
-    if (confirm(`Yakin ingin menghapus karyawan "${emp.name}" (${emp.nip})?`)) {
+    if (confirm(`Yakin ingin menghapus karyawan "${emp.name}" (${emp.nip})?\n\nKaryawan hilang dari daftar, absensi, dan generate gaji berikutnya. Riwayat absensi dan rekap gaji lamanya tetap tersimpan.`)) {
       try {
         await onUpdateEmployees(employees.filter(e => e.id !== emp.id));
         onToast(`Karyawan ${emp.name} berhasil dihapus.`);

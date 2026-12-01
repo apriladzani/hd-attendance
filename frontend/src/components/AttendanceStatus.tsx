@@ -1,6 +1,6 @@
 import React from 'react';
 import { AttendanceStatus as StatusType } from '../types';
-import { AlertCircle, CheckCircle, Clock, Coffee } from 'lucide-react';
+import { AlertCircle, CheckCircle, Clock, Coffee, XCircle } from 'lucide-react';
 
 interface AttendanceStatusBadgeProps {
   status: StatusType;
@@ -38,6 +38,13 @@ export const AttendanceStatusBadge: React.FC<AttendanceStatusBadgeProps> = ({
         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-rose-50 text-rose-800 border border-rose-200">
           {showIcon && <AlertCircle className="w-3.5 h-3.5 text-rose-600" />}
           Perlu Verifikasi
+        </span>
+      );
+    case 'Tidak Hadir':
+      return (
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-neutral-800 text-white border border-neutral-800">
+          {showIcon && <XCircle className="w-3.5 h-3.5 text-neutral-300" />}
+          Tidak Hadir
         </span>
       );
     default:
