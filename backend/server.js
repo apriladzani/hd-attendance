@@ -401,9 +401,11 @@ app.delete('/api/outlets/:id', async (req, res) => {
     if (!outletRows.length) {
       return res.status(404).json({ error: 'Outlet not found' });
     }
+    // Only attendances reference an outlet everywhere (employees.outlet_id does
+    // not exist in every database, e.g. production built from schema.sql).
     const [usedRows] = await pool.execute(
-      `SELECT (SELECT COUNT(*) FROM attendances WHERE outlet_id = ?) + (SELECT COUNT(*) FROM employees WHERE outlet_id = ?) AS used`,
-      [outletId, outletId]
+      'SELECT COUNT(*) AS used FROM attendances WHERE outlet_id = ?',
+      [outletId]
     );
     // An outlet that history points at is archived: the attendance rows keep its name.
     if (Number(usedRows[0].used) > 0) {
